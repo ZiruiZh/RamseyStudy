@@ -5,6 +5,8 @@ import sys
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
+import matplotlib
+matplotlib.use("Agg")  # Non-interactive backend; safe when plotting from a background thread
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
@@ -333,6 +335,7 @@ def plot_results(results_by_k: Dict[int, List[RamseyResult]], output_prefix: str
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig(f"{output_prefix}_P_valid.png", dpi=200)
+    plt.close()
 
     # Average monochromatic cliques
     plt.figure(figsize=(8, 5))
@@ -347,6 +350,101 @@ def plot_results(results_by_k: Dict[int, List[RamseyResult]], output_prefix: str
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig(f"{output_prefix}_avg_mono_cliques.png", dpi=200)
+    plt.close()
+
+
+# Aggregated stats per (k, n): list of (n, mean_p, min_p, max_p)
+AggregatedByK = Dict[int, List[Tuple[int, float, float, float]]]
+
+
+def run_experiment_repeated(
+    num_runs: int,
+    k_values: List[int],
+    n_min: int,
+    n_max: int,
+    exhaustive_max_n: int,
+    monte_carlo_trials: int,
+    base_seed: int,
+    progress_callback: Optional[Callable[..., None]] = None,
+    step_callback: Optional[Callable[[int, int, int, int], None]] = None,
+) -> Tuple[AggregatedByK, List[Dict[int, List[RamseyResult]]]]:
+    """
+    Run the full experiment num_runs times (seeds base_seed, base_seed+1, ...).
+    Returns (aggregated_by_k, list_of_results).
+    aggregated_by_k[k] = list of (n, mean_p, min_p, max_p) for each n.
+    """
+    all_runs: List[Dict[int, List[RamseyResult]]] = []
+    for run_idx in range(num_runs):
+        results_by_k = run_experiment(
+            k_values=k_values,
+            n_min=n_min,
+            n_max=n_max,
+            exhaustive_max_n=exhaustive_max_n,
+            monte_carlo_trials=monte_carlo_trials,
+            seed=base_seed + run_idx,
+            progress_callback=progress_callback,
+            step_callback=step_callback,
+        )
+        all_runs.append(results_by_k)
+
+    # Aggregate: for each k, each n index -> mean, min, max of valid_probability
+    aggregated: AggregatedByK = {}
+    for k in k_values:
+        n_vals = list(range(n_min, n_max + 1))
+        agg_list = []
+        for i, n in enumerate(n_vals):
+            ps = [run[k][i].valid_probability for run in all_runs]
+            mean_p = sum(ps) / len(ps)
+            min_p = min(ps)
+            max_p = max(ps)
+            agg_list.append((n, mean_p, min_p, max_p))
+        aggregated[k] = agg_list
+    return aggregated, all_runs
+
+
+def results_to_aggregated(results_by_k: Dict[int, List[RamseyResult]]) -> AggregatedByK:
+    """Convert a single run's results to AggregatedByK (mean = min = max = valid_probability)."""
+    return {
+        k: [(r.n, r.valid_probability, r.valid_probability, r.valid_probability) for r in results]
+        for k, results in results_by_k.items()
+    }
+
+
+def plot_proportion_vs_n(
+    aggregated_by_k: AggregatedByK,
+    output_prefix: str = "ramsey",
+    show_error_bars: bool = True,
+):
+    """
+    Plot proportion of successful (valid) graphs vs n.
+    y = proportion of 2-colorings with no monochromatic K_k, x = n.
+    When show_error_bars is True and there is variation (min != max), draw vertical bars from min to max.
+    """
+    plt.figure(figsize=(8, 5))
+    for k, points in sorted(aggregated_by_k.items()):
+        ns = [p[0] for p in points]
+        mean_ps = [p[1] for p in points]
+        min_ps = [p[2] for p in points]
+        max_ps = [p[3] for p in points]
+        if show_error_bars and any(mn != mx for mn, mx in zip(min_ps, max_ps)):
+            # Asymmetric error: lower = mean - min, upper = max - mean
+            yerr_lo = [mean_ps[i] - min_ps[i] for i in range(len(ns))]
+            yerr_hi = [max_ps[i] - mean_ps[i] for i in range(len(ns))]
+            plt.errorbar(
+                ns, mean_ps,
+                yerr=[yerr_lo, yerr_hi],
+                marker="o", label=f"k={k}", capsize=3,
+            )
+        else:
+            plt.plot(ns, mean_ps, marker="o", label=f"k={k}")
+    plt.xlabel("n")
+    plt.ylabel("Proportion of successful (valid) graphs")
+    plt.title("Proportion of 2-colorings of K_n with no monochromatic K_k")
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f"{output_prefix}_proportion_vs_n.png", dpi=200)
+    plt.close()
 
 
 def demo_networkx_graph(n: int, seed: int = 0) -> nx.Graph:
@@ -384,16 +482,37 @@ def _run_simulation_thread(params, log_queue, result_holder):
         def step_cb(k_val, n_val, checked, total):
             log_queue.put(("STEP", k_val, n_val, checked, total))
 
-        results_by_k = run_experiment(
-            k_values=params["k_values"],
-            n_min=params["n_min"],
-            n_max=params["n_max"],
-            exhaustive_max_n=params["exhaustive_max_n"],
-            monte_carlo_trials=params["trials"],
-            seed=params["seed"],
-            progress_callback=progress_cb,
-            step_callback=step_cb,
-        )
+        num_runs = params.get("num_runs", 1)
+        prefix = params["output_prefix"]
+
+        if num_runs > 1:
+            log_queue.put(f"Running {num_runs} repeated runs for error bars...\n")
+            aggregated, all_runs = run_experiment_repeated(
+                num_runs=num_runs,
+                k_values=params["k_values"],
+                n_min=params["n_min"],
+                n_max=params["n_max"],
+                exhaustive_max_n=params["exhaustive_max_n"],
+                monte_carlo_trials=params["trials"],
+                base_seed=params["seed"],
+                progress_callback=progress_cb,
+                step_callback=step_cb,
+            )
+            results_by_k = all_runs[-1]  # use last run for summary and other plots
+            plot_proportion_vs_n(aggregated, output_prefix=prefix, show_error_bars=True)
+        else:
+            results_by_k = run_experiment(
+                k_values=params["k_values"],
+                n_min=params["n_min"],
+                n_max=params["n_max"],
+                exhaustive_max_n=params["exhaustive_max_n"],
+                monte_carlo_trials=params["trials"],
+                seed=params["seed"],
+                progress_callback=progress_cb,
+                step_callback=step_cb,
+            )
+            aggregated = results_to_aggregated(results_by_k)
+            plot_proportion_vs_n(aggregated, output_prefix=prefix, show_error_bars=False)
 
         log_queue.put("\n--- Summary ---\n")
         for k_val, results in sorted(results_by_k.items()):
@@ -403,8 +522,10 @@ def _run_simulation_thread(params, log_queue, result_holder):
                 f"k={k_val}: decay_constant≈{decay:.4g}, "
                 f"phase_transition_n≈{n_crit:.4g}, steepness≈{slope:.4g}\n"
             )
-        plot_results(results_by_k, output_prefix=params["output_prefix"])
-        log_queue.put(f"\nPlots saved: {params['output_prefix']}_P_valid.png, {params['output_prefix']}_avg_mono_cliques.png\n")
+        plot_results(results_by_k, output_prefix=prefix)
+        log_queue.put(
+            f"\nPlots saved: {prefix}_proportion_vs_n.png, {prefix}_P_valid.png, {prefix}_avg_mono_cliques.png\n"
+        )
         result_holder.append(True)
         log_queue.put(("DONE", None))
     except Exception as e:
@@ -456,6 +577,9 @@ def _show_single_page_gui():
 
     trials_var = tk.StringVar(value="100000")
     add_row("Monte Carlo trials", ttk.Entry(settings, textvariable=trials_var, width=12))
+
+    num_runs_var = tk.StringVar(value="1")
+    add_row("Number of runs", ttk.Entry(settings, textvariable=num_runs_var, width=8), "for error bars")
 
     seed_var = tk.StringVar(value="0")
     add_row("Random seed", ttk.Entry(settings, textvariable=seed_var, width=10))
@@ -513,6 +637,12 @@ def _show_single_page_gui():
         except ValueError:
             trials = 100_000
         try:
+            num_runs = int(num_runs_var.get().strip())
+        except ValueError:
+            num_runs = 1
+        if num_runs < 1:
+            num_runs = 1
+        try:
             seed = int(seed_var.get().strip())
         except ValueError:
             seed = 0
@@ -523,6 +653,7 @@ def _show_single_page_gui():
             "n_max": n_max,
             "exhaustive_max_n": exhaustive_max_n,
             "trials": trials,
+            "num_runs": num_runs,
             "seed": seed,
             "output_prefix": prefix,
         }, None
@@ -631,6 +762,12 @@ def main():
         help="Monte Carlo trials per (n, k) for n > exhaustive-max-n (default 100000).",
     )
     parser.add_argument(
+        "--num-runs",
+        type=int,
+        default=1,
+        help="Number of repeated runs for error bars on proportion vs n plot (default 1).",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=0,
@@ -645,14 +782,30 @@ def main():
 
     args = parser.parse_args()
 
-    results_by_k = run_experiment(
-        k_values=args.k,
-        n_min=args.n_min,
-        n_max=args.n_max,
-        exhaustive_max_n=args.exhaustive_max_n,
-        monte_carlo_trials=args.trials,
-        seed=args.seed,
-    )
+    if args.num_runs > 1:
+        print(f"Running {args.num_runs} repeated runs for error bars...")
+        aggregated, all_runs = run_experiment_repeated(
+            num_runs=args.num_runs,
+            k_values=args.k,
+            n_min=args.n_min,
+            n_max=args.n_max,
+            exhaustive_max_n=args.exhaustive_max_n,
+            monte_carlo_trials=args.trials,
+            base_seed=args.seed,
+        )
+        results_by_k = all_runs[-1]
+        plot_proportion_vs_n(aggregated, output_prefix=args.output_prefix, show_error_bars=True)
+    else:
+        results_by_k = run_experiment(
+            k_values=args.k,
+            n_min=args.n_min,
+            n_max=args.n_max,
+            exhaustive_max_n=args.exhaustive_max_n,
+            monte_carlo_trials=args.trials,
+            seed=args.seed,
+        )
+        aggregated = results_to_aggregated(results_by_k)
+        plot_proportion_vs_n(aggregated, output_prefix=args.output_prefix, show_error_bars=False)
 
     # Estimate and print decay constants and phase transitions
     print("\nSummary statistics:")
@@ -666,6 +819,7 @@ def main():
 
     # Produce plots
     plot_results(results_by_k, output_prefix=args.output_prefix)
+    print(f"Plots saved: {args.output_prefix}_proportion_vs_n.png, {args.output_prefix}_P_valid.png, {args.output_prefix}_avg_mono_cliques.png")
 
 
 if __name__ == "__main__":

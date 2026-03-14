@@ -15,7 +15,10 @@ from tkinter import ttk, scrolledtext, messagebox
 # Import simulation (same directory)
 from ramsey_simulation import (
     run_experiment,
+    run_experiment_repeated,
     plot_results,
+    plot_proportion_vs_n,
+    results_to_aggregated,
     estimate_decay_constant,
     estimate_phase_transition,
 )
@@ -47,15 +50,35 @@ def run_simulation_thread(
                 f"for n={n}: possible=2^{n*(n-1)//2}={n_total_possible}, total_checked={n_total_checked}\n"
             )
 
-        results_by_k = run_experiment(
-            k_values=params["k_values"],
-            n_min=params["n_min"],
-            n_max=params["n_max"],
-            exhaustive_max_n=params["exhaustive_max_n"],
-            monte_carlo_trials=params["trials"],
-            seed=params["seed"],
-            progress_callback=progress_cb,
-        )
+        num_runs = params.get("num_runs", 1)
+        prefix = params["output_prefix"]
+
+        if num_runs > 1:
+            log_queue.put(f"Running {num_runs} repeated runs for error bars...\n")
+            aggregated, all_runs = run_experiment_repeated(
+                num_runs=num_runs,
+                k_values=params["k_values"],
+                n_min=params["n_min"],
+                n_max=params["n_max"],
+                exhaustive_max_n=params["exhaustive_max_n"],
+                monte_carlo_trials=params["trials"],
+                base_seed=params["seed"],
+                progress_callback=progress_cb,
+            )
+            results_by_k = all_runs[-1]
+            plot_proportion_vs_n(aggregated, output_prefix=prefix, show_error_bars=True)
+        else:
+            results_by_k = run_experiment(
+                k_values=params["k_values"],
+                n_min=params["n_min"],
+                n_max=params["n_max"],
+                exhaustive_max_n=params["exhaustive_max_n"],
+                monte_carlo_trials=params["trials"],
+                seed=params["seed"],
+                progress_callback=progress_cb,
+            )
+            aggregated = results_to_aggregated(results_by_k)
+            plot_proportion_vs_n(aggregated, output_prefix=prefix, show_error_bars=False)
 
         # Summary
         log_queue.put("\n--- Summary ---\n")
@@ -67,9 +90,10 @@ def run_simulation_thread(
                 f"phase_transition_n≈{n_crit:.4g}, steepness≈{slope:.4g}\n"
             )
 
-        prefix = params["output_prefix"]
         plot_results(results_by_k, output_prefix=prefix)
-        log_queue.put(f"\nPlots saved: {prefix}_P_valid.png, {prefix}_avg_mono_cliques.png\n")
+        log_queue.put(
+            f"\nPlots saved: {prefix}_proportion_vs_n.png, {prefix}_P_valid.png, {prefix}_avg_mono_cliques.png\n"
+        )
 
         result_holder.append((results_by_k, params))
         log_queue.put(("DONE", None))
@@ -127,6 +151,13 @@ class RamseyUI:
 
         self.trials_var = tk.StringVar(value="100000")
         row("Monte Carlo trials", ttk.Entry(settings, textvariable=self.trials_var, width=12))
+
+        self.num_runs_var = tk.IntVar(value=1)
+        row(
+            "Number of runs",
+            ttk.Spinbox(settings, from_=1, to=100, width=6, textvariable=self.num_runs_var),
+            "for error bars",
+        )
 
         self.seed_var = tk.IntVar(value=0)
         row("Random seed", ttk.Spinbox(settings, from_=0, to=999999, width=8, textvariable=self.seed_var))
@@ -207,6 +238,12 @@ class RamseyUI:
         except (ValueError, TypeError):
             trials = 100_000
         try:
+            num_runs = int(self.num_runs_var.get())
+        except (ValueError, tk.TclError):
+            num_runs = 1
+        if num_runs < 1:
+            num_runs = 1
+        try:
             seed = int(self.seed_var.get())
         except (ValueError, tk.TclError):
             seed = 0
@@ -217,6 +254,7 @@ class RamseyUI:
             "n_max": n_max,
             "exhaustive_max_n": exhaustive_max_n,
             "trials": trials,
+            "num_runs": num_runs,
             "seed": seed,
             "output_prefix": prefix,
         }
